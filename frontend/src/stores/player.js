@@ -13,6 +13,7 @@ export const usePlayerStore = defineStore('player', {
     volume: 0.75,
     loading: false,
     error: '',
+    queue: [],
   }),
 
   getters: {
@@ -22,6 +23,10 @@ export const usePlayerStore = defineStore('player', {
   },
 
   actions: {
+    setQueue(songs = []) {
+      this.queue = Array.isArray(songs) ? songs : []
+    },
+
     ensureAudio() {
       if (audio) return audio
 
@@ -55,7 +60,7 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async play(song = this.currentSong) {
-      if (!song) return false
+      if (!song || song.sourceType === 'spotify') return false
       const player = this.ensureAudio()
       this.error = ''
 
@@ -82,16 +87,45 @@ export const usePlayerStore = defineStore('player', {
     },
 
     pause() {
-      if (!audio) return
-      audio.pause()
-      this.position = audio.currentTime || 0
+      if (audio) {
+        audio.pause()
+        this.position = audio.currentTime || 0
+      }
       this.playing = false
       cancelAnimationFrame(animationFrame)
     },
 
+    selectExternal(song) {
+      this.pause()
+      this.currentSong = song
+      this.position = 0
+      this.duration = 0
+      this.loading = false
+      this.error = ''
+    },
+
     toggle() {
+      if (this.currentSong?.sourceType === 'spotify') return
       if (this.playing) this.pause()
       else this.play()
+    },
+
+    adjacentSong(direction) {
+      const playable = this.queue.filter((song) => song.sourceType !== 'spotify')
+      if (!playable.length) return null
+      const currentIndex = playable.findIndex((song) => song.id === this.currentSong?.id)
+      const startIndex = currentIndex < 0 ? 0 : currentIndex
+      return playable[(startIndex + direction + playable.length) % playable.length]
+    },
+
+    previous() {
+      const song = this.adjacentSong(-1)
+      if (song) this.play(song)
+    },
+
+    next() {
+      const song = this.adjacentSong(1)
+      if (song) this.play(song)
     },
 
     seek(value) {

@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "pinia": "^4.1.0",
+    "socket.io-client": "^4.8.4",
     "vue": "^3.5.46",
     "vue-router": "^5.6.1"
   },
@@ -20,5 +21,8 @@
     "@vitejs/devtools-vite": "^0.8.3",
     "@vitejs/plugin-vue": "^6.0.11",
     "vite": "^8.4.0"
+  },
+  "overrides": {
+    "ws": "^8.23.0"
   }
 }

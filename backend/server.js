@@ -1,21 +1,44 @@
 const express = require('express')
+const { createServer } = require('node:http')
 const { mkdirSync } = require('node:fs')
 const { unlink } = require('node:fs/promises')
 const { extname, join } = require('node:path')
 const { randomUUID } = require('node:crypto')
 const multer = require('multer')
+const helmet = require('helmet')
+const { Server } = require('socket.io')
 const {
   closeDatabase,
   getDatabaseState,
   initializeDatabase,
   query,
 } = require('./db')
+const {
+  authenticateAccessToken,
+  createAuthRouter,
+  requireAdmin,
+  verifyAccessToken,
+} = require('./auth')
 
 const app = express()
+const httpServer = createServer(app)
 const port = Number(process.env.PORT || 5000)
 const uploadDirectory = join(__dirname, 'uploads')
 
 mkdirSync(uploadDirectory, { recursive: true })
+
+const realtimeOrigins = (process.env.FRONTEND_ORIGINS
+  || 'http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:5174,http://localhost:5174')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean)
+const io = new Server(httpServer, {
+  cors: {
+    origin: realtimeOrigins,
+    credentials: true,
+  },
+})
+const onlineUsers = new Map()
 
 const allowedAudioExtensions = new Set(['.mp3', '.wav'])
 const upload = multer({
@@ -36,13 +59,15 @@ const upload = multer({
 })
 
 const fallbackSongs = [
-  { id: 1, title: 'Electric Dreams', artist: 'Nova Pulse', genre: 'Electronic', bpm: 128, duration: 18, audioUrl: 'synth:128', color: 'linear-gradient(135deg, #64d7ff, #4355c8 58%, #d449a0)' },
-  { id: 2, title: 'After Midnight', artist: 'Lunar Echo', genre: 'Lo-fi', bpm: 92, duration: 18, audioUrl: 'synth:92', color: 'linear-gradient(135deg, #f19b44, #39b9a7 55%, #24376f)' },
-  { id: 3, title: 'Silent Motion', artist: 'Ari Lane', genre: 'Piano', bpm: 110, duration: 18, audioUrl: 'synth:110', color: 'linear-gradient(135deg, #9b1e31, #3b1220 60%, #e55b78)' },
-  { id: 4, title: 'Neon Skyline', artist: 'Future Youth', genre: 'Pop', bpm: 120, duration: 18, audioUrl: 'synth:120', color: 'linear-gradient(135deg, #7e4ab0, #f08956 58%, #29184e)' },
-  { id: 5, title: 'Five Signals', artist: 'White Lines', genre: 'Electronic', bpm: 136, duration: 18, audioUrl: 'synth:136', color: 'linear-gradient(135deg, #4454d5, #ee8c9f 52%, #1f265d)' },
+  { id: 1, title: 'Electric Dreams', artist: 'Nova Pulse', genre: 'Electronic', bpm: 128, duration: 18, sourceType: 'synth', audioUrl: 'synth:128', spotifyUrl: null, color: 'linear-gradient(135deg, #64d7ff, #4355c8 58%, #d449a0)' },
+  { id: 2, title: 'After Midnight', artist: 'Lunar Echo', genre: 'Lo-fi', bpm: 92, duration: 18, sourceType: 'synth', audioUrl: 'synth:92', spotifyUrl: null, color: 'linear-gradient(135deg, #f19b44, #39b9a7 55%, #24376f)' },
+  { id: 3, title: 'Silent Motion', artist: 'Ari Lane', genre: 'Piano', bpm: 110, duration: 18, sourceType: 'synth', audioUrl: 'synth:110', spotifyUrl: null, color: 'linear-gradient(135deg, #9b1e31, #3b1220 60%, #e55b78)' },
+  { id: 4, title: 'Neon Skyline', artist: 'Future Youth', genre: 'Pop', bpm: 120, duration: 18, sourceType: 'synth', audioUrl: 'synth:120', spotifyUrl: null, color: 'linear-gradient(135deg, #7e4ab0, #f08956 58%, #29184e)' },
+  { id: 5, title: 'Five Signals', artist: 'White Lines', genre: 'Electronic', bpm: 136, duration: 18, sourceType: 'synth', audioUrl: 'synth:136', spotifyUrl: null, color: 'linear-gradient(135deg, #4454d5, #ee8c9f 52%, #1f265d)' },
 ]
 
+app.disable('x-powered-by')
+app.use(helmet())
 app.use(express.json({ limit: '2mb' }))
 app.use('/uploads', express.static(uploadDirectory, {
   fallthrough: false,
@@ -61,10 +86,73 @@ function mapSong(row) {
     genre: row.genre,
     bpm: Number(row.bpm),
     duration: Number(row.duration),
+    sourceType: row.source_type || 'local',
     audioUrl: row.audio_url,
+    spotifyUrl: row.spotify_url,
     coverUrl: row.cover_url,
     color: row.color,
+    beatmapCount: Number(row.beatmap_count || 0),
     createdAt: row.created_at,
+  }
+}
+
+const songSourceTypes = new Set(['local', 'synth', 'spotify'])
+const songGenres = new Set(['Electronic', 'Pop', 'Piano', 'Lo-fi', 'Other'])
+const defaultSongColor = 'linear-gradient(135deg, #1db954, #2368b5 55%, #7928ca)'
+
+function optionalText(value, maximumLength = 500) {
+  const text = String(value || '').trim()
+  return text ? text.slice(0, maximumLength) : null
+}
+
+function normalizeSongPayload(body = {}) {
+  const title = String(body.title || '').trim()
+  const artist = String(body.artist || '').trim()
+  const genre = String(body.genre || 'Other').trim() || 'Other'
+  const sourceType = String(body.sourceType || 'local').trim().toLowerCase()
+  const bpm = positiveInteger(body.bpm, 120)
+  const duration = Number(body.duration || 0)
+  let audioUrl = optionalText(body.audioUrl)
+  const spotifyUrl = optionalText(body.spotifyUrl)
+  const coverUrl = optionalText(body.coverUrl)
+  const color = optionalText(body.color, 255) || defaultSongColor
+
+  if (!title || title.length > 160 || !artist || artist.length > 160 || genre.length > 80) {
+    return { error: 'Tên bài hát, nghệ sĩ hoặc thể loại không hợp lệ' }
+  }
+  if (!songGenres.has(genre)) {
+    return { error: 'Thể loại bài hát không nằm trong danh mục cho phép' }
+  }
+  if (!songSourceTypes.has(sourceType)) {
+    return { error: 'Nguồn nhạc phải là local, synth hoặc spotify' }
+  }
+  if (bpm < 30 || bpm > 300 || !Number.isFinite(duration) || duration < 0) {
+    return { error: 'BPM phải từ 30–300 và thời lượng không được âm' }
+  }
+  if (sourceType === 'spotify') {
+    if (!spotifyUrl || !/^https:\/\/open\.spotify\.com\/(track|album|playlist)\//i.test(spotifyUrl)) {
+      return { error: 'Vui lòng nhập liên kết Spotify hợp lệ' }
+    }
+    audioUrl = null
+  } else if (sourceType === 'synth') {
+    audioUrl ||= `synth:${bpm}`
+  } else if (!audioUrl) {
+    return { error: 'Nguồn local cần có audioUrl' }
+  }
+
+  return {
+    data: {
+      title,
+      artist,
+      genre,
+      bpm,
+      duration,
+      sourceType,
+      audioUrl,
+      spotifyUrl: sourceType === 'spotify' ? spotifyUrl : null,
+      coverUrl,
+      color,
+    },
   }
 }
 
@@ -83,10 +171,68 @@ function positiveInteger(value, fallback = 0) {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback
 }
 
+function gradeForAccuracy(accuracy) {
+  if (accuracy >= 95) return 'S'
+  if (accuracy >= 90) return 'A'
+  if (accuracy >= 80) return 'B'
+  if (accuracy >= 70) return 'C'
+  return 'D'
+}
+
+function maximumBeatmapScore(noteCount) {
+  let maximum = 0
+  for (let combo = 1; combo <= noteCount; combo += 1) {
+    maximum += 1000 + Math.min(combo, 100) * 10
+  }
+  return maximum
+}
+
 async function removeUploadedFile(file) {
   if (!file?.path) return
   await unlink(file.path).catch(() => {})
 }
+
+app.use('/api/auth', requireDatabase, createAuthRouter())
+
+io.use(async (socket, next) => {
+  const token = socket.handshake.auth?.token || ''
+  if (!token) {
+    socket.user = null
+    return next()
+  }
+  try {
+    const payload = verifyAccessToken(token)
+    const [rows] = await query(
+      'SELECT id, email, display_name, role FROM users WHERE id = ?',
+      [Number(payload.sub)],
+    )
+    if (!rows[0]) return next(new Error('unauthorized'))
+    socket.user = {
+      id: Number(rows[0].id),
+      email: rows[0].email,
+      displayName: rows[0].display_name,
+      role: rows[0].role,
+    }
+    return next()
+  } catch {
+    return next(new Error('unauthorized'))
+  }
+})
+
+io.on('connection', (socket) => {
+  if (!socket.user) return
+  const userId = socket.user.id
+  onlineUsers.set(userId, (onlineUsers.get(userId) || 0) + 1)
+  socket.join(`user:${userId}`)
+  io.emit('presence:update', { onlineUsers: onlineUsers.size })
+
+  socket.on('disconnect', () => {
+    const remaining = (onlineUsers.get(userId) || 1) - 1
+    if (remaining <= 0) onlineUsers.delete(userId)
+    else onlineUsers.set(userId, remaining)
+    io.emit('presence:update', { onlineUsers: onlineUsers.size })
+  })
+})
 
 app.get('/api/health', (_req, res) => {
   const database = getDatabaseState()
@@ -104,9 +250,14 @@ app.get('/api/songs', asyncRoute(async (_req, res) => {
   }
 
   const [rows] = await query(`
-    SELECT id, title, artist, genre, bpm, duration, audio_url, cover_url, color, created_at
+    SELECT songs.id, songs.title, songs.artist, songs.genre, songs.bpm,
+           songs.duration, songs.source_type, songs.audio_url,
+           songs.spotify_url, songs.cover_url, songs.color, songs.created_at,
+           COUNT(beatmaps.id) AS beatmap_count
     FROM songs
-    ORDER BY created_at DESC, id ASC
+    LEFT JOIN beatmaps ON beatmaps.song_id = songs.id
+    GROUP BY songs.id
+    ORDER BY songs.created_at DESC, songs.id ASC
   `)
   return res.json({ data: rows.map(mapSong), source: 'mysql' })
 }))
@@ -122,60 +273,125 @@ app.get('/api/songs/:id', asyncRoute(async (req, res) => {
   }
 
   const [rows] = await query(`
-    SELECT id, title, artist, genre, bpm, duration, audio_url, cover_url, color, created_at
-    FROM songs WHERE id = ?
+    SELECT songs.id, songs.title, songs.artist, songs.genre, songs.bpm,
+           songs.duration, songs.source_type, songs.audio_url,
+           songs.spotify_url, songs.cover_url, songs.color, songs.created_at,
+           COUNT(beatmaps.id) AS beatmap_count
+    FROM songs
+    LEFT JOIN beatmaps ON beatmaps.song_id = songs.id
+    WHERE songs.id = ?
+    GROUP BY songs.id
   `, [id])
 
   if (!rows[0]) return res.status(404).json({ message: 'Không tìm thấy bài hát' })
   return res.json({ data: mapSong(rows[0]), source: 'mysql' })
 }))
 
-app.post('/api/songs', requireDatabase, asyncRoute(async (req, res) => {
-  const {
-    title,
-    artist,
-    genre = 'Other',
-    bpm = 120,
-    duration = 0,
-    audioUrl,
-    coverUrl = null,
-    color = null,
-  } = req.body
-
-  if (!title?.trim() || !artist?.trim() || !audioUrl?.trim()) {
-    return res.status(400).json({ message: 'title, artist và audioUrl là bắt buộc' })
-  }
-
-  const numericBpm = positiveInteger(bpm, 120)
-  const numericDuration = Number(duration)
-
-  if (numericBpm < 30 || numericBpm > 300 || !Number.isFinite(numericDuration) || numericDuration < 0) {
-    return res.status(400).json({ message: 'BPM hoặc thời lượng không hợp lệ' })
-  }
-
+app.post('/api/songs', requireDatabase, authenticateAccessToken, requireAdmin, asyncRoute(async (req, res) => {
+  const normalized = normalizeSongPayload(req.body)
+  if (normalized.error) return res.status(400).json({ message: normalized.error })
+  const song = normalized.data
   const [result] = await query(`
-    INSERT INTO songs (title, artist, genre, bpm, duration, audio_url, cover_url, color)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `, [title.trim(), artist.trim(), genre.trim(), numericBpm, numericDuration, audioUrl.trim(), coverUrl, color])
+    INSERT INTO songs
+      (title, artist, genre, bpm, duration, source_type, audio_url,
+       spotify_url, cover_url, color)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    song.title,
+    song.artist,
+    song.genre,
+    song.bpm,
+    song.duration,
+    song.sourceType,
+    song.audioUrl,
+    song.spotifyUrl,
+    song.coverUrl,
+    song.color,
+  ])
 
   const [rows] = await query(`
-    SELECT id, title, artist, genre, bpm, duration, audio_url, cover_url, color, created_at
-    FROM songs WHERE id = ?
+    SELECT songs.id, songs.title, songs.artist, songs.genre, songs.bpm,
+           songs.duration, songs.source_type, songs.audio_url,
+           songs.spotify_url, songs.cover_url, songs.color, songs.created_at,
+           0 AS beatmap_count
+    FROM songs WHERE songs.id = ?
   `, [result.insertId])
 
-  return res.status(201).json({ data: mapSong(rows[0]) })
+  const createdSong = mapSong(rows[0])
+  io.emit('songs:updated', { action: 'created', song: createdSong })
+  return res.status(201).json({ data: createdSong })
+}))
+
+app.put('/api/songs/:id', requireDatabase, authenticateAccessToken, requireAdmin, asyncRoute(async (req, res) => {
+  const id = positiveInteger(req.params.id)
+  if (!id) return res.status(400).json({ message: 'ID bài hát không hợp lệ' })
+
+  const [existingRows] = await query('SELECT bpm FROM songs WHERE id = ?', [id])
+  if (!existingRows[0]) return res.status(404).json({ message: 'Không tìm thấy bài hát' })
+
+  const normalized = normalizeSongPayload({
+    ...req.body,
+    bpm: req.body.bpm ?? Number(existingRows[0].bpm),
+  })
+  if (normalized.error) return res.status(400).json({ message: normalized.error })
+  const song = normalized.data
+
+  const [result] = await query(`
+    UPDATE songs
+    SET title = ?, artist = ?, genre = ?, bpm = ?, duration = ?,
+        source_type = ?, audio_url = ?, spotify_url = ?, cover_url = ?, color = ?
+    WHERE id = ?
+  `, [
+    song.title,
+    song.artist,
+    song.genre,
+    song.bpm,
+    song.duration,
+    song.sourceType,
+    song.audioUrl,
+    song.spotifyUrl,
+    song.coverUrl,
+    song.color,
+    id,
+  ])
+  if (!result.affectedRows) return res.status(404).json({ message: 'Không tìm thấy bài hát' })
+
+  const [rows] = await query(`
+    SELECT songs.id, songs.title, songs.artist, songs.genre, songs.bpm,
+           songs.duration, songs.source_type, songs.audio_url,
+           songs.spotify_url, songs.cover_url, songs.color, songs.created_at,
+           COUNT(beatmaps.id) AS beatmap_count
+    FROM songs
+    LEFT JOIN beatmaps ON beatmaps.song_id = songs.id
+    WHERE songs.id = ?
+    GROUP BY songs.id
+  `, [id])
+  const updatedSong = mapSong(rows[0])
+  io.emit('songs:updated', { action: 'updated', song: updatedSong })
+  return res.json({ data: updatedSong })
+}))
+
+app.delete('/api/songs/:id', requireDatabase, authenticateAccessToken, requireAdmin, asyncRoute(async (req, res) => {
+  const id = positiveInteger(req.params.id)
+  if (!id) return res.status(400).json({ message: 'ID bài hát không hợp lệ' })
+
+  const [result] = await query('DELETE FROM songs WHERE id = ?', [id])
+  if (!result.affectedRows) return res.status(404).json({ message: 'Không tìm thấy bài hát' })
+  io.emit('songs:updated', { action: 'deleted', songId: id })
+  return res.status(204).end()
 }))
 
 app.post(
   '/api/songs/upload',
   requireDatabase,
+  authenticateAccessToken,
+  requireAdmin,
   upload.single('audio'),
   asyncRoute(async (req, res) => {
     const {
       title,
       artist,
       genre = 'Other',
-      bpm = 120,
       duration = 0,
     } = req.body
 
@@ -183,7 +399,7 @@ app.post(
       return res.status(400).json({ message: 'Vui lòng chọn file MP3 hoặc WAV' })
     }
 
-    const numericBpm = positiveInteger(bpm, 120)
+    const numericBpm = 120
     const numericDuration = Number(duration)
 
     if (!title?.trim() || !artist?.trim()) {
@@ -191,9 +407,9 @@ app.post(
       return res.status(400).json({ message: 'Tên bài hát và nghệ sĩ là bắt buộc' })
     }
 
-    if (numericBpm < 30 || numericBpm > 300 || !Number.isFinite(numericDuration) || numericDuration <= 0) {
+    if (!songGenres.has(genre.trim()) || !Number.isFinite(numericDuration) || numericDuration <= 0) {
       await removeUploadedFile(req.file)
-      return res.status(400).json({ message: 'BPM hoặc thời lượng không hợp lệ' })
+      return res.status(400).json({ message: 'Thể loại hoặc thời lượng không hợp lệ' })
     }
 
     const audioUrl = `/uploads/${req.file.filename}`
@@ -206,11 +422,14 @@ app.post(
       `, [title.trim(), artist.trim(), genre.trim(), numericBpm, numericDuration, audioUrl, color])
 
       const [rows] = await query(`
-        SELECT id, title, artist, genre, bpm, duration, audio_url, cover_url, color, created_at
+        SELECT id, title, artist, genre, bpm, duration, source_type,
+               audio_url, spotify_url, cover_url, color, created_at
         FROM songs WHERE id = ?
       `, [result.insertId])
 
-      return res.status(201).json({ data: mapSong(rows[0]) })
+      const createdSong = mapSong(rows[0])
+      io.emit('songs:updated', { action: 'created', song: createdSong })
+      return res.status(201).json({ data: createdSong })
     } catch (error) {
       await removeUploadedFile(req.file)
       throw error
@@ -244,7 +463,7 @@ app.get('/api/beatmaps/:id', requireDatabase, asyncRoute(async (req, res) => {
   return res.json({ data: beatmap })
 }))
 
-app.post('/api/beatmaps', requireDatabase, asyncRoute(async (req, res) => {
+app.post('/api/beatmaps', requireDatabase, authenticateAccessToken, requireAdmin, asyncRoute(async (req, res) => {
   const { songId, difficulty, bpm, offsetMs = 0, notes } = req.body
   const allowedDifficulties = new Set(['easy', 'normal', 'hard'])
 
@@ -294,45 +513,71 @@ app.post('/api/beatmaps', requireDatabase, asyncRoute(async (req, res) => {
       notes_json = VALUES(notes_json)
   `, [songId, difficulty, numericBpm, Number(offsetMs) || 0, JSON.stringify(normalizedNotes)])
 
-  return res.status(201).json({
-    data: {
+  const savedBeatmap = {
       id: result.insertId,
       songId,
       difficulty,
       bpm: numericBpm,
       offsetMs: Number(offsetMs) || 0,
       notes: normalizedNotes,
-    },
-  })
+  }
+  io.emit('songs:updated', { action: 'beatmap-updated', songId })
+  return res.status(201).json({ data: savedBeatmap })
 }))
 
-app.post('/api/scores', requireDatabase, asyncRoute(async (req, res) => {
+app.post('/api/scores', requireDatabase, authenticateAccessToken, asyncRoute(async (req, res) => {
   const {
     beatmapId,
-    playerName = 'Guest',
     score = 0,
     maxCombo = 0,
     accuracy = 0,
-    grade = 'F',
   } = req.body
 
+  const numericScore = Number(score)
+  const numericCombo = Number(maxCombo)
   const numericAccuracy = Number(accuracy)
-  if (!positiveInteger(beatmapId) || numericAccuracy < 0 || numericAccuracy > 100) {
+  if (
+    !positiveInteger(beatmapId)
+    || !Number.isInteger(numericScore)
+    || numericScore < 0
+    || !Number.isInteger(numericCombo)
+    || numericCombo < 0
+    || !Number.isFinite(numericAccuracy)
+    || numericAccuracy < 0
+    || numericAccuracy > 100
+  ) {
     return res.status(400).json({ message: 'Dữ liệu điểm không hợp lệ' })
   }
 
+  const [beatmaps] = await query(
+    'SELECT JSON_LENGTH(notes_json) AS noteCount FROM beatmaps WHERE id = ?',
+    [beatmapId],
+  )
+  if (!beatmaps[0]) return res.status(404).json({ message: 'Không tìm thấy beatmap' })
+  const noteCount = Number(beatmaps[0].noteCount)
+  if (numericCombo > noteCount || numericScore > maximumBeatmapScore(noteCount)) {
+    return res.status(400).json({ message: 'Điểm hoặc combo vượt giới hạn beatmap' })
+  }
+  const serverGrade = gradeForAccuracy(numericAccuracy)
+
   const [result] = await query(`
-    INSERT INTO scores (beatmap_id, player_name, score, max_combo, accuracy, grade)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO scores (beatmap_id, user_id, player_name, score, max_combo, accuracy, grade)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `, [
     beatmapId,
-    String(playerName).trim().slice(0, 80) || 'Guest',
-    positiveInteger(score),
-    positiveInteger(maxCombo),
+    req.user.id,
+    req.user.displayName,
+    numericScore,
+    numericCombo,
     numericAccuracy,
-    String(grade).trim().slice(0, 4) || 'F',
+    serverGrade,
   ])
 
+  io.emit('leaderboard:updated', {
+    scoreId: Number(result.insertId),
+    beatmapId,
+    playerName: req.user.displayName,
+  })
   return res.status(201).json({ data: { id: result.insertId } })
 }))
 
@@ -349,7 +594,7 @@ app.get('/api/leaderboard', requireDatabase, asyncRoute(async (req, res) => {
 
   values.push(limit)
   const [rows] = await query(`
-    SELECT scores.id, scores.beatmap_id AS beatmapId,
+    SELECT scores.id, scores.beatmap_id AS beatmapId, scores.user_id AS userId,
            scores.player_name AS playerName, scores.score,
            scores.max_combo AS maxCombo, scores.accuracy, scores.grade,
            scores.created_at AS createdAt, beatmaps.difficulty,
@@ -365,6 +610,10 @@ app.get('/api/leaderboard', requireDatabase, asyncRoute(async (req, res) => {
   res.json({ data: rows })
 }))
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ message: 'Không tìm thấy API' })
+})
+
 app.use((error, _req, res, _next) => {
   console.error(error)
   if (error instanceof multer.MulterError || error.message === 'Chỉ chấp nhận file MP3 hoặc WAV') {
@@ -375,10 +624,11 @@ app.use((error, _req, res, _next) => {
     })
   }
   const status = Number(error.status || error.statusCode || 500)
-  res.status(status).json({
+  const response = {
     message: status === 404 ? 'Không tìm thấy tài nguyên' : 'Lỗi máy chủ',
-    detail: error.message,
-  })
+  }
+  if (process.env.NODE_ENV !== 'production') response.detail = error.message
+  res.status(status).json(response)
 })
 
 async function start() {
@@ -389,12 +639,12 @@ async function start() {
     console.warn(`MySQL chưa sẵn sàng (${error.code || error.message}). API đang dùng dữ liệu demo.`)
   }
 
-  const server = app.listen(port, '127.0.0.1', () => {
+  httpServer.listen(port, '127.0.0.1', () => {
     console.log(`API đang chạy tại http://127.0.0.1:${port}`)
   })
 
   async function shutdown() {
-    server.close(async () => {
+    httpServer.close(async () => {
       await closeDatabase()
       process.exit(0)
     })

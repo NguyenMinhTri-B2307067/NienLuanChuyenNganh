@@ -1,3 +1,18 @@
+CREATE TABLE IF NOT EXISTS users (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  email VARCHAR(190) NOT NULL,
+  display_name VARCHAR(80) NOT NULL,
+  role ENUM('user', 'admin') NOT NULL DEFAULT 'user',
+  password_hash VARCHAR(255) NOT NULL,
+  failed_login_count TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  locked_until DATETIME NULL,
+  last_login_at DATETIME NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_users_email (email)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS songs (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT,
   title VARCHAR(160) NOT NULL,
@@ -5,7 +20,9 @@ CREATE TABLE IF NOT EXISTS songs (
   genre VARCHAR(80) NOT NULL DEFAULT 'Other',
   bpm SMALLINT UNSIGNED NOT NULL DEFAULT 120,
   duration DECIMAL(10, 3) NOT NULL DEFAULT 0,
-  audio_url VARCHAR(500) NOT NULL,
+  source_type ENUM('local', 'synth', 'spotify') NOT NULL DEFAULT 'local',
+  audio_url VARCHAR(500) NULL,
+  spotify_url VARCHAR(500) NULL,
   cover_url VARCHAR(500) NULL,
   color VARCHAR(255) NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -34,6 +51,7 @@ CREATE TABLE IF NOT EXISTS beatmaps (
 CREATE TABLE IF NOT EXISTS scores (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   beatmap_id INT UNSIGNED NOT NULL,
+  user_id INT UNSIGNED NULL,
   player_name VARCHAR(80) NOT NULL DEFAULT 'Guest',
   score INT UNSIGNED NOT NULL DEFAULT 0,
   max_combo INT UNSIGNED NOT NULL DEFAULT 0,
@@ -42,7 +60,30 @@ CREATE TABLE IF NOT EXISTS scores (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   INDEX idx_scores_ranking (beatmap_id, score),
+  INDEX idx_scores_user (user_id),
   CONSTRAINT fk_scores_beatmap
     FOREIGN KEY (beatmap_id) REFERENCES beatmaps(id)
+    ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_scores_user
+    FOREIGN KEY (user_id) REFERENCES users(id)
+    ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id INT UNSIGNED NOT NULL,
+  token_hash CHAR(64) NOT NULL,
+  expires_at DATETIME NOT NULL,
+  revoked_at DATETIME NULL,
+  replaced_by_hash CHAR(64) NULL,
+  user_agent VARCHAR(255) NULL,
+  ip_address VARCHAR(64) NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_refresh_token_hash (token_hash),
+  INDEX idx_refresh_user (user_id),
+  INDEX idx_refresh_expiry (expires_at),
+  CONSTRAINT fk_refresh_user
+    FOREIGN KEY (user_id) REFERENCES users(id)
     ON UPDATE CASCADE ON DELETE CASCADE
 ) ENGINE=InnoDB;
